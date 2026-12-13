@@ -25,6 +25,16 @@ const selfBuildTeamId = repoEnv.T3CODE_SELF_BUILD_TEAM_ID?.trim();
 const selfBuildBundleIdentifier = repoEnv.T3CODE_SELF_BUILD_BUNDLE_ID?.trim();
 const selfBuildAppName = repoEnv.T3CODE_SELF_BUILD_APP_NAME?.trim() || "T3 Self";
 const selfBuildScheme = repoEnv.T3CODE_SELF_BUILD_SCHEME?.trim() || "t3code-self";
+// Self-hosted push relay (selfbuild/push-relay): comma-separated base URLs tried in order, and its bearer secret.
+const selfBuildPushRelayUrls = (repoEnv.T3CODE_SELF_BUILD_PUSH_RELAY_URLS ?? "")
+  .split(",")
+  .map((url) => url.trim().replace(/\/+$/, ""))
+  .filter((url) => /^https?:\/\//.test(url));
+const selfBuildPushRelayToken = repoEnv.T3CODE_SELF_BUILD_PUSH_RELAY_TOKEN?.trim();
+const selfBuildPushRelay =
+  isSelfBuild && selfBuildPushRelayUrls.length > 0 && selfBuildPushRelayToken
+    ? { urls: selfBuildPushRelayUrls, token: selfBuildPushRelayToken }
+    : null;
 
 if (
   isSelfBuild &&
@@ -531,6 +541,8 @@ const config: ExpoConfig = {
     appVariant: APP_VARIANT,
     iosPersonalTeamBuild: isIosPersonalTeamBuild,
     selfBuild: isSelfBuild,
+    // Omitted when unset: a manifest null reads back as a truthy {}.
+    ...(selfBuildPushRelay ? { selfPushRelay: selfBuildPushRelay } : {}),
     relay: {
       url: repoEnv.T3CODE_RELAY_URL ?? null,
     },
