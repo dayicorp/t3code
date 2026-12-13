@@ -49,6 +49,8 @@ export interface LiveActivitySend {
   readonly token: string;
   readonly event: "update" | "end";
   readonly aggregate: RelayAgentActivityAggregateState;
+  /** overrides.ts #1: copy for the card's own labels, sent as the `text` prop. */
+  readonly text?: Record<string, unknown> | null;
   readonly alert: AgentActivityAlert | null;
   readonly nowMs: number;
 }
@@ -67,6 +69,7 @@ export interface ApnsSender {
 interface LiveActivityPayloadInput {
   readonly event: "update" | "end";
   readonly aggregate: RelayAgentActivityAggregateState;
+  readonly text?: Record<string, unknown> | null;
   readonly alert: AgentActivityAlert | null;
   readonly nowSeconds: number;
 }
@@ -74,9 +77,12 @@ interface LiveActivityPayloadInput {
 const base64url = (input: string | Buffer): string => Buffer.from(input).toString("base64url");
 
 /** ApnsClient.ts: contentState */
-const contentState = (aggregate: RelayAgentActivityAggregateState) => ({
+const contentState = (
+  aggregate: RelayAgentActivityAggregateState,
+  text: Record<string, unknown> | null | undefined,
+) => ({
   name: LIVE_ACTIVITY_NAME,
-  props: JSON.stringify(aggregate),
+  props: JSON.stringify(text ? { ...aggregate, text } : aggregate),
 });
 
 /** ApnsClient.ts: liveActivityAlertPayload */
@@ -86,13 +92,13 @@ const liveActivityAlertPayload = (alert: AgentActivityAlert) => ({
 
 /** ApnsClient.ts: buildLiveActivityRequest (payload only) */
 function buildLiveActivityPayload(input: LiveActivityPayloadInput) {
-  const { event, aggregate, alert, nowSeconds } = input;
+  const { event, aggregate, text, alert, nowSeconds } = input;
   if (event === "end") {
     return {
       aps: {
         timestamp: nowSeconds,
         event,
-        "content-state": contentState(aggregate),
+        "content-state": contentState(aggregate, text),
         ...(alert ? liveActivityAlertPayload(alert) : {}),
         "dismissal-date": nowSeconds,
       },
@@ -103,7 +109,7 @@ function buildLiveActivityPayload(input: LiveActivityPayloadInput) {
       timestamp: nowSeconds,
       event,
       ...(alert ? liveActivityAlertPayload(alert) : {}),
-      "content-state": contentState(aggregate),
+      "content-state": contentState(aggregate, text),
       "stale-date": nowSeconds + STALE_AFTER_SECONDS,
     },
   };
@@ -322,6 +328,7 @@ export class ApnsClient implements ApnsSender {
       payload: makeLiveActivityPayload({
         event: input.event,
         aggregate: input.aggregate,
+        text: input.text ?? null,
         alert: input.alert,
         nowSeconds: Math.floor(input.nowMs / 1_000),
       }),

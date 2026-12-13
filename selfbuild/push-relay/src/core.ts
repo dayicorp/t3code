@@ -17,6 +17,7 @@ import {
   type RelayAgentActivityState,
 } from "./official.ts";
 import {
+  cardText,
   endedAggregate,
   localizeAggregate,
   OTHER_APNS_ENVIRONMENT,
@@ -232,21 +233,25 @@ export class RelayCore {
           token: delivery.token,
           notification: delivery.notification,
         });
-      case "live_activity_end":
+      case "live_activity_end": {
+        const aggregate = endedAggregate(nowMs, this.#locale);
         return this.#apns.sendLiveActivity({
           environment,
           token: delivery.token,
           event: "end",
-          aggregate: endedAggregate(nowMs, this.#locale),
+          aggregate,
+          text: cardText(aggregate, this.#locale),
           alert: delivery.alert,
           nowMs,
         });
+      }
       case "live_activity_update":
         return this.#apns.sendLiveActivity({
           environment,
           token: delivery.token,
           event: "update",
           aggregate: delivery.aggregate,
+          text: cardText(delivery.aggregate, this.#locale),
           alert: delivery.alert,
           nowMs,
         });

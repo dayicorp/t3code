@@ -45,7 +45,9 @@ function carries the name of the upstream one it follows:
 
 All in `src/overrides.ts`, except the keepalive:
 
-1. Card and alert text can be Chinese (`"locale": "zh"`).
+1. Card and alert text can be Chinese (`"locale": "zh"`): row statuses, the alert count line,
+   and the card's own labels, which travel as the `text` prop the widget already accepts
+   (`AgentActivityText`). A push from T3 Connect has no `text`, so its card labels are English.
 2. An `end` event always carries a content-state and removes the card at once. iOS 27 drops an
    `end` without one ("Incoming message does not contain a payload").
 3. An unchanged card with running work is re-sent every 4 minutes, so a long run does not turn
@@ -55,6 +57,9 @@ All in `src/overrides.ts`, except the keepalive:
 5. A live row is republished once its thread has moved 30 minutes past the last publish
    (`LIVE_ROW_KEEPALIVE_MS` in `src/awareness.ts`). Upstream expires a running row 2 hours after
    its last publish and a waiting one after 24; with the keepalive that measures real inactivity.
+
+As upstream does, an update without an alert is sent at APNs priority 5, which Apple delivers
+when it sees fit: on the simulator it arrived together with the next priority 10 push.
 
 A card appears when a message is sent from the phone, or when the app is opened while an agent
 is working; from then on the relay updates it with the app closed. Upstream's app does not

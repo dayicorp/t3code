@@ -48,6 +48,38 @@ export function localizeAggregate(
   };
 }
 
+/**
+ * The card's own labels, in the shape of `AgentActivityText` in
+ * apps/mobile/src/widgets/AgentActivity.tsx. The widget extension has no translation catalogs:
+ * the app passes this copy when it updates a card itself, and a push without it reads English.
+ */
+export function cardText(
+  aggregate: RelayAgentActivityAggregateState,
+  locale: Locale,
+): Record<string, unknown> | null {
+  if (locale !== "zh") return null;
+  const maxCount = Math.min(Math.max(aggregate.activeCount, aggregate.activities.length, 1), 20);
+  const countTable = (format: (count: number) => string): Record<string, string> =>
+    Object.fromEntries(
+      Array.from({ length: maxCount }, (_, index) => [String(index + 1), format(index + 1)]),
+    );
+  return {
+    outOfDate: "已过期",
+    failed: ZH_STATUS.failed,
+    done: ZH_STATUS.completed,
+    workFailed: "代理运行失败",
+    workCompleted: "代理已完成",
+    statusOutOfDate: "代理状态已过期",
+    approval: ZH_STATUS.waiting_for_approval,
+    input: ZH_STATUS.waiting_for_input,
+    noActiveAgents: "没有运行中的代理",
+    activeAgents: countTable((count) => `${count} 个代理运行中`),
+    active: countTable((count) => `${count} 个运行中`),
+    needAttention: countTable((count) => `${count} 个等你处理`),
+    needYou: countTable((count) => `${count} 个等你处理`),
+  };
+}
+
 /** Upstream's alert for `rows`; rows already carry localized statuses, only the count line needs it. */
 export function localizedAlertForRows(
   rows: ReadonlyArray<RelayAgentActivityAggregateRow>,
