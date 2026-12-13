@@ -1,4 +1,3 @@
-import Constants from "expo-constants";
 import type {
   RelayAgentActivitySnapshotResponse,
   RelayDeviceRegistrationRequest,
@@ -20,20 +19,22 @@ export const SELF_PUSH_RELAY_IDENTITY = "self-push-relay";
 
 const REQUEST_TIMEOUT_MS = 5_000;
 
+/**
+ * Build-time values, set by selfbuild/ios.sh: comma-separated relay base URLs tried in order,
+ * and the relay's bearer secret. Null when either is missing.
+ */
 export function resolveSelfPushRelayConfig(
-  extra: Record<string, unknown> | undefined = Constants.expoConfig?.extra,
+  source: { readonly urls?: string | undefined; readonly token?: string | undefined } = {
+    urls: process.env.EXPO_PUBLIC_T3_SELF_PUSH_RELAY_URLS,
+    token: process.env.EXPO_PUBLIC_T3_SELF_PUSH_RELAY_TOKEN,
+  },
 ): SelfPushRelayConfig | null {
-  if (extra?.selfBuild !== true) return null;
-  const relay = extra.selfPushRelay;
-  if (typeof relay !== "object" || relay === null) return null;
-  const { urls, token } = relay as { readonly urls?: unknown; readonly token?: unknown };
-  if (!Array.isArray(urls) || typeof token !== "string" || token.trim().length === 0) return null;
-  const validUrls = urls.filter(
-    (url): url is string => typeof url === "string" && /^https?:\/\/[^/]/.test(url),
-  );
-  return validUrls.length > 0
-    ? { urls: validUrls.map((url) => url.replace(/\/+$/, "")), token: token.trim() }
-    : null;
+  const token = source.token?.trim() ?? "";
+  const urls = (source.urls ?? "")
+    .split(",")
+    .map((url) => url.trim().replace(/\/+$/, ""))
+    .filter((url) => /^https?:\/\/[^/]/.test(url));
+  return urls.length > 0 && token.length > 0 ? { urls, token } : null;
 }
 
 export class SelfPushRelayRequestError extends Schema.TaggedError<SelfPushRelayRequestError>()(

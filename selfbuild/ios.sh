@@ -28,6 +28,9 @@ if [[ -f "$PUSH_RELAY_ENV" ]]; then
   # shellcheck disable=SC1090
   . "$PUSH_RELAY_ENV"
   set +a
+  # Inlined into the JS bundle; apps/mobile/src/features/agent-awareness/selfPushRelay.ts reads them.
+  export EXPO_PUBLIC_T3_SELF_PUSH_RELAY_URLS="${T3CODE_SELF_BUILD_PUSH_RELAY_URLS:-}"
+  export EXPO_PUBLIC_T3_SELF_PUSH_RELAY_TOKEN="${T3CODE_SELF_BUILD_PUSH_RELAY_TOKEN:-}"
 fi
 
 DEVICE="${1:-}"

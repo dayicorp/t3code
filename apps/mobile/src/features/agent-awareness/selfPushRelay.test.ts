@@ -1,7 +1,5 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 
-vi.mock("expo-constants", () => ({ default: { expoConfig: { extra: {} } } }));
-
 import { makeSelfPushRelayClient, resolveSelfPushRelayConfig } from "./selfPushRelay";
 
 const config = { urls: ["http://lan.test:3774", "https://remote.test/t3push"], token: "secret" };
@@ -9,28 +7,18 @@ const config = { urls: ["http://lan.test:3774", "https://remote.test/t3push"], t
 const ok = (body: unknown) => Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
 
 describe("resolveSelfPushRelayConfig", () => {
-  it("is null outside a self build or without a relay", () => {
-    expect(resolveSelfPushRelayConfig({ selfPushRelay: config })).toBeNull();
-    expect(resolveSelfPushRelayConfig({ selfBuild: true })).toBeNull();
-    expect(
-      resolveSelfPushRelayConfig({ selfBuild: true, selfPushRelay: { urls: [], token: "x" } }),
-    ).toBeNull();
-    expect(
-      resolveSelfPushRelayConfig({
-        selfBuild: true,
-        selfPushRelay: { urls: ["ftp://x"], token: "x" },
-      }),
-    ).toBeNull();
+  it("is null without build-time values, addresses or a secret", () => {
+    expect(resolveSelfPushRelayConfig()).toBeNull();
+    expect(resolveSelfPushRelayConfig({ urls: "http://lan.test:3774" })).toBeNull();
+    expect(resolveSelfPushRelayConfig({ urls: "", token: "x" })).toBeNull();
+    expect(resolveSelfPushRelayConfig({ urls: "ftp://x, lan.test", token: "x" })).toBeNull();
   });
 
-  it("keeps http(s) addresses and trims trailing slashes", () => {
+  it("keeps http(s) addresses in order and trims trailing slashes", () => {
     expect(
       resolveSelfPushRelayConfig({
-        selfBuild: true,
-        selfPushRelay: {
-          urls: ["http://lan.test:3774/", 5, "https://remote.test/t3push"],
-          token: " secret ",
-        },
+        urls: " http://lan.test:3774/ ,ftp://x,https://remote.test/t3push",
+        token: " secret ",
       }),
     ).toEqual(config);
   });

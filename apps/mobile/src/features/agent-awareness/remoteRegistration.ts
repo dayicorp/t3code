@@ -1,4 +1,4 @@
-import { addPushToStartTokenListener, type LiveActivity } from "expo-widgets";
+import { type LiveActivity } from "expo-widgets";
 import {
   configureAndroidAgentNotifications,
   clearAndroidAgentNotifications,
@@ -16,7 +16,6 @@ import {
   type RelayDeviceRegistrationRequest,
   type RelayAgentActivitySnapshotResponse,
   type RelayLiveActivityRegistrationRequest,
-  type RelayOkResponse,
 } from "@t3tools/contracts/relay";
 import { findErrorTraceId } from "@t3tools/client-runtime/errors";
 import { ManagedRelay } from "@t3tools/client-runtime/relay";
@@ -49,13 +48,8 @@ import {
 } from "./agentLiveActivity";
 import { resolveCloudPublicConfig } from "../cloud/publicConfig";
 import { supportsAgentAwarenessPush } from "./capabilities";
-import { requestAgentNotificationPermission } from "./notificationPermissions";
 import { makeRelayDeviceRegistrationRequest, resolveApsEnvironment } from "./registrationPayload";
-import {
-  makeSelfPushRelayClient,
-  resolveSelfPushRelayConfig,
-  SELF_PUSH_RELAY_IDENTITY,
-} from "./selfPushRelay";
+import { activateSelfPushRelaySession, selfPushRelaySession } from "./selfPushRelayRegistration";
 
 const REMOTE_ACTIVITY_REGISTRATION_RETRY_MS = 15_000;
 
@@ -74,7 +68,6 @@ const AgentAwarenessOperation = Schema.Literals([
   "load-live-activity-prime-preferences",
   "prime-live-activity",
   "load-registration-record",
-  "self-push-relay-request",
 ]);
 
 export class AgentAwarenessOperationError extends Schema.TaggedError<AgentAwarenessOperationError>()(
@@ -98,57 +91,6 @@ export type AgentAwarenessRegistrationServices =
   | MobileStorage.MobileStorage
   | MobilePreferencesStore;
 
-interface AgentAwarenessRelayClient {
-  readonly registerDevice: (input: {
-    readonly clerkToken: string;
-    readonly payload: RelayDeviceRegistrationRequest;
-  }) => Effect.Effect<RelayOkResponse, AgentAwarenessRegistrationError>;
-  readonly unregisterDevice: (input: {
-    readonly clerkToken: string;
-    readonly deviceId: string;
-  }) => Effect.Effect<RelayOkResponse, AgentAwarenessRegistrationError>;
-  readonly registerLiveActivity: (input: {
-    readonly clerkToken: string;
-    readonly payload: RelayLiveActivityRegistrationRequest;
-  }) => Effect.Effect<RelayOkResponse, AgentAwarenessRegistrationError>;
-  readonly getAgentActivitySnapshot: (input: {
-    readonly clerkToken: string;
-  }) => Effect.Effect<RelayAgentActivitySnapshotResponse, AgentAwarenessRegistrationError>;
-}
-
-// Self builds (T3CODE_SELF_BUILD with a push relay configured) register with the
-// self-hosted relay; every other build uses T3 Connect's.
-const selfPushRelayConfig = resolveSelfPushRelayConfig();
-const selfPushRelay = selfPushRelayConfig ? makeSelfPushRelayClient(selfPushRelayConfig) : null;
-
-const viaSelfPushRelay = <A>(send: () => Promise<A>) =>
-  Effect.tryPromise({
-    try: send,
-    catch: (cause) =>
-      new AgentAwarenessOperationError({ operation: "self-push-relay-request", cause }),
-  });
-
-const selfPushRelayClient: AgentAwarenessRelayClient | null = selfPushRelay
-  ? {
-      registerDevice: (input) =>
-        viaSelfPushRelay(() => selfPushRelay.registerDevice(input.payload)),
-      unregisterDevice: (input) =>
-        viaSelfPushRelay(() => selfPushRelay.unregisterDevice(input.deviceId)),
-      registerLiveActivity: (input) =>
-        viaSelfPushRelay(() => selfPushRelay.registerLiveActivity(input.payload)),
-      getAgentActivitySnapshot: () =>
-        viaSelfPushRelay(() => selfPushRelay.getAgentActivitySnapshot()),
-    }
-  : null;
-
-const agentAwarenessRelayClient: Effect.Effect<
-  AgentAwarenessRelayClient,
-  never,
-  ManagedRelay.ManagedRelayClient
-> = selfPushRelayClient
-  ? Effect.succeed(selfPushRelayClient)
-  : ManagedRelay.ManagedRelayClient.pipe(Effect.map((client) => client));
-
 // ActivityKit returns new wrappers per id; serialize by id to prevent stale-token registration.
 const activityPushTokenLocks = new Map<string, Semaphore.Semaphore>();
 // Each accepted registration replays the relay aggregate, repairing drifted or orphaned activities.
@@ -166,8 +108,6 @@ let registeredWithPushToken = false;
 let nativePushTokenRotations = 0;
 let pushTokenSubscription: { remove: () => void } | null = null;
 let appStateSubscription: { remove: () => void } | null = null;
-let lastPushToStartToken: string | null = null;
-let pushToStartTokenSubscription: { remove: () => void } | null = null;
 
 export type AgentAwarenessRegistrationStatus = "unknown" | "pending" | "registered" | "failed";
 let registrationStatus: AgentAwarenessRegistrationStatus = "unknown";
@@ -218,7 +158,6 @@ let pendingDeviceRegistration: {
 
 interface DeviceRegistrationInput {
   readonly observedPushToken?: string;
-  readonly observedPushToStartToken?: string;
 }
 
 interface RegisterDeviceInput extends DeviceRegistrationInput {
@@ -233,9 +172,7 @@ function mergeAgentAwarenessRegistrationPreferences(
 }
 
 function readRelayConfig(): { readonly url: string } | null {
-  if (selfPushRelayConfig) {
-    return { url: selfPushRelayConfig.urls.join(",") };
-  }
+  if (selfPushRelaySession) return selfPushRelaySession;
   const relayUrl = resolveCloudPublicConfig().relay.url;
   if (!relayUrl) {
     return null;
@@ -263,6 +200,20 @@ export function setAgentAwarenessRelayTokenProvider(
   provider: (() => Promise<string | null>) | null,
   identity?: string,
 ): void {
+  // Self build: no cloud account ever signs in, so the self-hosted relay's session takes its place.
+  if (
+    provider === null &&
+    activateSelfPushRelaySession({
+      setTokenProvider: setAgentAwarenessRelayTokenProvider,
+      onNotificationsGranted: () =>
+        runRegistrationInBackground(
+          refreshAgentAwarenessRegistration(),
+          "self push relay registration failed",
+        ),
+    })
+  ) {
+    return;
+  }
   const isExistingIdentity =
     provider !== null &&
     !shouldRegisterAgentAwarenessDeviceForProvider(relayTokenProviderIdentity, identity);
@@ -288,8 +239,6 @@ export function setAgentAwarenessRelayTokenProvider(
     pushTokenSubscription = null;
     appStateSubscription?.remove();
     appStateSubscription = null;
-    pushToStartTokenSubscription?.remove();
-    pushToStartTokenSubscription = null;
     if (activeLiveActivityRegistrationRetry) {
       clearTimeout(activeLiveActivityRegistrationRetry);
       activeLiveActivityRegistrationRetry = null;
@@ -305,7 +254,6 @@ export function setAgentAwarenessRelayTokenProvider(
   }
   ensurePushTokenListener();
   ensureAppStateListener();
-  ensurePushToStartTokenListener();
   runRegistrationInBackground(
     refreshActiveLiveActivityRemoteRegistration(),
     "active live activity registration after cloud sign-in failed",
@@ -331,43 +279,10 @@ export function releaseAgentAwarenessRelayTokenProvider(): void {
   pushTokenSubscription = null;
   appStateSubscription?.remove();
   appStateSubscription = null;
-  pushToStartTokenSubscription?.remove();
-  pushToStartTokenSubscription = null;
   if (activeLiveActivityRegistrationRetry) {
     clearTimeout(activeLiveActivityRegistrationRetry);
     activeLiveActivityRegistrationRetry = null;
   }
-}
-
-/**
- * Self builds have no cloud account: the self-hosted relay's bearer secret stands in for the
- * session, and notification permission is requested once the app is active.
- */
-export function activateSelfPushRelayRegistration(): boolean {
-  if (!selfPushRelayConfig) {
-    return false;
-  }
-  const { token } = selfPushRelayConfig;
-  setAgentAwarenessRelayTokenProvider(() => Promise.resolve(token), SELF_PUSH_RELAY_IDENTITY);
-  const requestPermission = () =>
-    runRegistrationInBackground(
-      requestAgentNotificationPermission.pipe(
-        Effect.flatMap((permission) =>
-          permission.type === "granted" ? refreshAgentAwarenessRegistration() : Effect.void,
-        ),
-      ),
-      "self push relay notification permission request failed",
-    );
-  if (AppState.currentState === "active") {
-    requestPermission();
-    return true;
-  }
-  const subscription = AppState.addEventListener("change", (state) => {
-    if (state !== "active") return;
-    subscription.remove();
-    requestPermission();
-  });
-  return true;
 }
 
 function iosMajorVersion(): number {
@@ -484,7 +399,6 @@ function registrationSignature(body: RelayDeviceRegistrationRequest): string {
     body.preferences.notifyOnInput,
     body.preferences.notifyOnCompletion,
     body.preferences.notifyOnFailure,
-    ...(body.pushToStartToken ? [body.pushToStartToken] : []),
   ].join("|");
 }
 
@@ -542,7 +456,7 @@ const registerDeviceWithRelay = Effect.fn("remoteRegistration.registerDeviceWith
     return;
   }
 
-  const client = yield* agentAwarenessRelayClient;
+  const client = yield* ManagedRelay.ManagedRelayClient;
   yield* client.registerDevice({
     clerkToken: token,
     payload,
@@ -582,7 +496,7 @@ const unregisterDeviceWithRelay = Effect.fn("remoteRegistration.unregisterDevice
       return;
     }
 
-    const client = yield* agentAwarenessRelayClient;
+    const client = yield* ManagedRelay.ManagedRelayClient;
     yield* client.unregisterDevice({
       clerkToken: token,
       deviceId: input.deviceId,
@@ -592,9 +506,7 @@ const unregisterDeviceWithRelay = Effect.fn("remoteRegistration.unregisterDevice
 
 function environmentPublishesAgentActivity(environmentId: EnvironmentId): boolean {
   // The self-hosted relay reads thread state itself; the environment publishes nothing.
-  if (selfPushRelay) {
-    return true;
-  }
+  if (selfPushRelaySession) return true;
   return (
     appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId)?.environment.capabilities
       .agentActivityPublishing !== false
@@ -677,7 +589,7 @@ const readAgentActivitySnapshot: () => Effect.Effect<
     if (!token) {
       return null;
     }
-    const client = yield* agentAwarenessRelayClient;
+    const client = yield* ManagedRelay.ManagedRelayClient;
     return yield* client.getAgentActivitySnapshot({ clerkToken: token });
   },
   Effect.catch((error) =>
@@ -698,7 +610,7 @@ const registerLiveActivityWithRelay = Effect.fn("remoteRegistration.registerLive
       return false;
     }
 
-    const client = yield* agentAwarenessRelayClient;
+    const client = yield* ManagedRelay.ManagedRelayClient;
     yield* client.registerLiveActivity({
       clerkToken: token,
       payload: body,
@@ -735,12 +647,7 @@ function mergeDeviceRegistrationInput(
   next: DeviceRegistrationInput,
 ): DeviceRegistrationInput {
   const observedPushToken = next.observedPushToken ?? current.observedPushToken;
-  const observedPushToStartToken =
-    next.observedPushToStartToken ?? current.observedPushToStartToken;
-  return {
-    ...(observedPushToken ? { observedPushToken } : {}),
-    ...(observedPushToStartToken ? { observedPushToStartToken } : {}),
-  };
+  return observedPushToken ? { observedPushToken } : {};
 }
 
 function registrationAddsInformation(
@@ -748,10 +655,7 @@ function registrationAddsInformation(
   next: DeviceRegistrationInput,
 ): boolean {
   return (
-    (next.observedPushToken !== undefined &&
-      next.observedPushToken !== current.observedPushToken) ||
-    (next.observedPushToStartToken !== undefined &&
-      next.observedPushToStartToken !== current.observedPushToStartToken)
+    next.observedPushToken !== undefined && next.observedPushToken !== current.observedPushToken
   );
 }
 
@@ -874,9 +778,6 @@ const registerDevice = Effect.fn("remoteRegistration.registerDevice")(function* 
         ? { apsEnvironment: resolveApsEnvironment(Constants.expoConfig?.extra?.appVariant) }
         : {}),
       ...(pushTokenRegistration.pushToken ? { pushToken: pushTokenRegistration.pushToken } : {}),
-      ...(selfPushRelay && Platform.OS === "ios" && lastPushToStartToken
-        ? { pushToStartToken: lastPushToStartToken }
-        : {}),
       notificationsEnabled: pushTokenRegistration.notificationsEnabled,
       preferences,
     }),
@@ -900,25 +801,6 @@ function ensurePushTokenListener(): void {
         "native push token rotation registration failed",
       );
     }
-  });
-}
-
-// Only the self-hosted relay stores a push-to-start token; T3 Connect's never remote-starts a card.
-function ensurePushToStartTokenListener(): void {
-  if (pushToStartTokenSubscription || !selfPushRelay || Platform.OS !== "ios") {
-    return;
-  }
-
-  pushToStartTokenSubscription = addPushToStartTokenListener((event) => {
-    const token = event.activityPushToStartToken.trim();
-    if (token.length === 0 || token === lastPushToStartToken) {
-      return;
-    }
-    lastPushToStartToken = token;
-    enqueueDeviceRegistration(
-      { observedPushToStartToken: token },
-      "push-to-start token registration failed",
-    );
   });
 }
 
@@ -1016,9 +898,6 @@ export function __resetAgentAwarenessRemoteRegistrationForTest(): void {
   pushTokenSubscription = null;
   appStateSubscription?.remove();
   appStateSubscription = null;
-  pushToStartTokenSubscription?.remove();
-  pushToStartTokenSubscription = null;
-  lastPushToStartToken = null;
   if (activeLiveActivityRegistrationRetry) {
     clearTimeout(activeLiveActivityRegistrationRetry);
     activeLiveActivityRegistrationRetry = null;
