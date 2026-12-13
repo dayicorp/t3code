@@ -19,6 +19,24 @@ const runtimeVersionPolicy =
 const personalTeamBundleIdentifier = repoEnv.T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID?.trim();
 const IOS_BUNDLE_IDENTIFIER_PATTERN = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
 
+// Self-build (fork): own paid team and bundle id, OTA updates off, no t3.codes associated domains.
+const isSelfBuild = repoEnv.T3CODE_SELF_BUILD === "1";
+const selfBuildTeamId = repoEnv.T3CODE_SELF_BUILD_TEAM_ID?.trim();
+const selfBuildBundleIdentifier = repoEnv.T3CODE_SELF_BUILD_BUNDLE_ID?.trim();
+const selfBuildAppName = repoEnv.T3CODE_SELF_BUILD_APP_NAME?.trim() || "T3 Self";
+const selfBuildScheme = repoEnv.T3CODE_SELF_BUILD_SCHEME?.trim() || "t3code-self";
+
+if (
+  isSelfBuild &&
+  (!selfBuildTeamId ||
+    !selfBuildBundleIdentifier ||
+    !IOS_BUNDLE_IDENTIFIER_PATTERN.test(selfBuildBundleIdentifier))
+) {
+  throw new Error(
+    "T3CODE_SELF_BUILD=1 requires T3CODE_SELF_BUILD_TEAM_ID and a reverse-DNS T3CODE_SELF_BUILD_BUNDLE_ID.",
+  );
+}
+
 // Compiled into the native project. Without a relay, Observe's native side could dispatch to
 // Expo's own ingest before observe.ts turns it off; `.invalid` never resolves (RFC 6761).
 const observeEndpointUrl = repoEnv.T3CODE_RELAY_URL?.trim()
@@ -117,7 +135,16 @@ function resolveAppVariant(value: string | undefined): AppVariant {
   }
 }
 
-const variant = VARIANT_CONFIG[APP_VARIANT];
+const baseVariant = VARIANT_CONFIG[APP_VARIANT];
+const variant = isSelfBuild
+  ? {
+      ...baseVariant,
+      appName: selfBuildAppName,
+      scheme: selfBuildScheme,
+      iosBundleIdentifier: selfBuildBundleIdentifier!,
+      assets: DEVELOPMENT_ASSETS,
+    }
+  : baseVariant;
 // Copied thread links open the app. app.t3.codes/.well-known lists every variant's identifiers.
 const HOSTED_APP_HOST = "app.t3.codes";
 const iosBundleIdentifier = isIosPersonalTeamBuild
@@ -252,24 +279,30 @@ const config: ExpoConfig = {
   orientation: "portrait",
   icon: variant.assets.appIcon,
   userInterfaceStyle: "automatic",
-  updates: {
-    enabled: repoEnv.T3CODE_MOBILE_UPDATES_ENABLED !== "0",
-    url: "https://u.expo.dev/d763fcb8-d37c-41ea-a773-b54a0ab4a454",
-    checkAutomatically: "ON_LOAD",
-    fallbackToCacheTimeout: 0,
-  },
+  updates: isSelfBuild
+    ? { enabled: false, checkAutomatically: "NEVER", fallbackToCacheTimeout: 0 }
+    : {
+        enabled: repoEnv.T3CODE_MOBILE_UPDATES_ENABLED !== "0",
+        url: "https://u.expo.dev/d763fcb8-d37c-41ea-a773-b54a0ab4a454",
+        checkAutomatically: "ON_LOAD",
+        fallbackToCacheTimeout: 0,
+      },
   ios: {
     icon: variant.assets.iosIcon,
     supportsTablet: true,
     requireFullScreen: process.env.T3_SHOWCASE_CAPTURE_BUILD === "1",
     bundleIdentifier: iosBundleIdentifier,
     // Avoid Personal Team fallback: it cannot sign App Groups, Apple sign-in or push entitlements.
-    appleTeamId: "ARK85ZXQ4Z",
-    associatedDomains: [
-      `applinks:${variant.relyingParty}`,
-      `webcredentials:${variant.relyingParty}`,
-      `applinks:${HOSTED_APP_HOST}`,
-    ],
+    appleTeamId: isSelfBuild ? selfBuildTeamId! : "ARK85ZXQ4Z",
+    ...(isSelfBuild
+      ? {}
+      : {
+          associatedDomains: [
+            `applinks:${variant.relyingParty}`,
+            `webcredentials:${variant.relyingParty}`,
+            `applinks:${HOSTED_APP_HOST}`,
+          ],
+        }),
     entitlements: {
       "keychain-access-groups": [`$(AppIdentifierPrefix)${variant.iosBundleIdentifier}`],
     },
@@ -393,7 +426,10 @@ const config: ExpoConfig = {
       },
     ],
     // Gate Clerk here: withoutIosPersonalTeamCapabilities runs too early to strip its entitlement.
-    ["@clerk/expo", { theme: "./clerk-theme.json", appleSignIn: !isIosPersonalTeamBuild }],
+    [
+      "@clerk/expo",
+      { theme: "./clerk-theme.json", appleSignIn: !isIosPersonalTeamBuild && !isSelfBuild },
+    ],
     "expo-web-browser",
     [
       "expo-quick-actions",
@@ -494,6 +530,7 @@ const config: ExpoConfig = {
   extra: {
     appVariant: APP_VARIANT,
     iosPersonalTeamBuild: isIosPersonalTeamBuild,
+    selfBuild: isSelfBuild,
     relay: {
       url: repoEnv.T3CODE_RELAY_URL ?? null,
     },
