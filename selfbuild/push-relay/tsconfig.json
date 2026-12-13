@@ -1,0 +1,11 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023"],
+    "types": ["node"],
+    // Plain Node program: the workspace's Effect lint rules (no node: imports, no Date, ...) do not apply.
+    "plugins": []
+  },
+  "include": ["relay.ts", "src/**/*.ts"]
+}

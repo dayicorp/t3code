@@ -1,7 +1,7 @@
 import * as NodeAssert from "node:assert/strict";
 import * as NodeTest from "node:test";
 
-import { AwarenessTracker } from "../src/awareness.mjs";
+import { AwarenessTracker, LIVE_ROW_KEEPALIVE_MS } from "../src/awareness.ts";
 import { ENVIRONMENT_ID, snapshot, T0, thread } from "./fixtures.mjs";
 
 const step = (tracker, nowMs, ...threads) =>
@@ -79,7 +79,7 @@ NodeTest.test(
       activityRunStatus: "running",
       pendingRuntimeRequest: {
         id: "request-1",
-        kind: "command_approval",
+        kind: "command",
         createdAt: "2026-12-13T10:00:01.000Z",
       },
     });
@@ -104,7 +104,7 @@ NodeTest.test("a waiting subagent surfaces on its top-level thread", () => {
   const child = thread({
     id: "thread-2",
     title: "child",
-    creationSource: "agent",
+    creationSource: "mcp",
     lineage: {
       parentThreadId: "thread-1",
       rootThreadId: "thread-1",
@@ -114,7 +114,7 @@ NodeTest.test("a waiting subagent surfaces on its top-level thread", () => {
     activityRunStatus: "running",
     pendingRuntimeRequest: {
       id: "request-9",
-      kind: "command_approval",
+      kind: "command",
       createdAt: "2026-12-13T10:00:02.000Z",
     },
     updatedAt: "2026-12-13T10:00:02.000Z",
@@ -163,4 +163,38 @@ NodeTest.test("rows restored from disk are not re-announced", () => {
   const done = thread({ status: "completed", latestRunCompletedAt: "2026-12-13T10:00:30.000Z" });
   step(restarted, T0 + 62_000, done);
   NodeAssert.equal(step(restarted, T0 + 68_000, done)[0].state.phase, "completed");
+});
+
+NodeTest.test("a thread the upstream schema rejects is counted and left out", () => {
+  const decoded = snapshot(
+    thread({ status: "running" }),
+    thread({ id: "thread-2", status: "bogus" }),
+  );
+  NodeAssert.equal(decoded.threads.length, 1);
+  NodeAssert.equal(decoded.undecodedThreads, 1);
+});
+
+NodeTest.test("a blank title is not publishable, as upstream's publish schema rejects it", () => {
+  const tracker = new AwarenessTracker({ startedAtMs: T0 });
+  NodeAssert.deepEqual(
+    step(
+      tracker,
+      T0 + 1_000,
+      thread({ status: "running", activityRunStatus: "running", title: " " }),
+    ),
+    [],
+  );
+});
+
+NodeTest.test("a live row is republished once its thread has moved past the keepalive", () => {
+  const tracker = new AwarenessTracker({ startedAtMs: T0 });
+  const running = (updatedAt) =>
+    thread({ status: "running", activityRunStatus: "running", updatedAt });
+  step(tracker, T0 + 1_000, running("2026-12-13T10:00:00.000Z"));
+  NodeAssert.deepEqual(step(tracker, T0 + 60_000, running("2026-12-13T10:20:00.000Z")), []);
+  const later = new Date(T0 + LIVE_ROW_KEEPALIVE_MS).toISOString();
+  const [publish] = step(tracker, T0 + LIVE_ROW_KEEPALIVE_MS, running(later));
+  NodeAssert.equal(publish.state.phase, "running");
+  NodeAssert.equal(publish.state.updatedAt, later);
+  NodeAssert.deepEqual(step(tracker, T0 + LIVE_ROW_KEEPALIVE_MS + 2_000, running(later)), []);
 });

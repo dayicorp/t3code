@@ -4,10 +4,11 @@
   "description": "Pushes T3 Code agent activity from a self-hosted t3 server straight to APNs (Live Activity + alerts).",
   "type": "module",
   "scripts": {
-    "start": "node relay.mjs",
-    "test": "node --test test/"
+    "build": "./build.sh",
+    "start": "node dist/relay.mjs",
+    "test": "./build.sh && node --test test/"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=26"
   }
 }

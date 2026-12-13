@@ -1,13 +1,12 @@
 import * as NodeAssert from "node:assert/strict";
 import * as NodeTest from "node:test";
 
-import { makeLiveActivityPayload } from "../src/apns.mjs";
-import { RelayCore } from "../src/core.mjs";
-import { Store } from "../src/store.mjs";
+import { makeLiveActivityPayload } from "../src/apns.ts";
+import { RegistrationInvalidError, RelayCore } from "../src/core.ts";
+import { Store } from "../src/store.ts";
 
 const DEVICE_TOKEN = "a".repeat(64);
 const ACTIVITY_TOKEN = "b".repeat(160);
-const START_TOKEN = "c".repeat(160);
 const T0 = Date.parse("2026-12-13T10:00:00.000Z");
 
 function state(phase, overrides = {}) {
@@ -25,10 +24,7 @@ function state(phase, overrides = {}) {
   };
 }
 
-function setup({
-  remoteStart = false,
-  respond = () => ({ ok: true, status: 200, apnsId: "id" }),
-} = {}) {
+function setup({ locale = "en", respond = () => ({ ok: true, status: 200, apnsId: "id" }) } = {}) {
   const clock = { now: T0 };
   const sent = [];
   const apns = {
@@ -42,16 +38,31 @@ function setup({
     },
   };
   const store = new Store(null);
-  const core = new RelayCore({ store, apns, remoteStart, now: () => clock.now });
+  const core = new RelayCore({ store, apns, locale, now: () => clock.now });
   return { clock, sent, store, core };
 }
 
+const preferences = (overrides = {}) => ({
+  liveActivitiesEnabled: true,
+  notificationsEnabled: true,
+  notifyOnApproval: true,
+  notifyOnInput: true,
+  notifyOnCompletion: true,
+  notifyOnFailure: true,
+  ...overrides,
+});
+
+// The body the app sends: upstream's RelayDeviceRegistrationRequest.
 const device = (overrides = {}) => ({
   deviceId: "device-0001",
   label: "iPhone",
   platform: "ios",
+  iosMajorVersion: 27,
+  appVersion: "2.5.0",
+  bundleId: "com.example.t3self",
+  apsEnvironment: "production",
   pushToken: DEVICE_TOKEN,
-  preferences: { liveActivitiesEnabled: true, notificationsEnabled: true },
+  preferences: preferences(),
   ...overrides,
 });
 
@@ -139,7 +150,7 @@ NodeTest.test(
     await core.publish({ threadId: "thread-1", state: state("running") });
     await core.registerLiveActivity({ deviceId: "device-0001", activityPushToken: ACTIVITY_TOKEN });
     await core.registerDevice(
-      device({ preferences: { liveActivitiesEnabled: false, notificationsEnabled: true } }),
+      device({ preferences: preferences({ liveActivitiesEnabled: false }) }),
     );
     NodeAssert.equal(sent.at(-1).event, "end");
     await core.publish({ threadId: "thread-1", state: state("waiting_for_approval") });
@@ -148,45 +159,68 @@ NodeTest.test(
   },
 );
 
-NodeTest.test("notifications off: the card still updates but nothing rings", async () => {
-  const { sent, core } = setup();
-  await core.registerDevice(
-    device({ preferences: { liveActivitiesEnabled: true, notificationsEnabled: false } }),
-  );
-  await core.publish({ threadId: "thread-1", state: state("waiting_for_approval") });
-  NodeAssert.equal(sent.length, 0);
-  await core.registerLiveActivity({ deviceId: "device-0001", activityPushToken: ACTIVITY_TOKEN });
-  await core.publish({ threadId: "thread-1", state: state("waiting_for_input") });
-  NodeAssert.equal(sent.at(-1).event, "update");
-  NodeAssert.equal(sent.at(-1).alert, null);
-});
-
 NodeTest.test(
-  "remote start is off by default and sends a start push only when enabled",
+  "notifications off: no notification push; the card update carries upstream's alert",
   async () => {
-    const off = setup();
-    await off.core.registerDevice(device({ pushToStartToken: START_TOKEN }));
-    await off.core.publish({ threadId: "thread-1", state: state("running") });
-    NodeAssert.equal(off.sent.length, 0);
-
-    const on = setup({ remoteStart: true });
-    await on.core.registerDevice(device({ pushToStartToken: START_TOKEN }));
-    await on.core.publish({ threadId: "thread-1", state: state("running") });
-    NodeAssert.equal(on.sent.length, 1);
-    NodeAssert.equal(on.sent[0].event, "start");
-    NodeAssert.equal(on.sent[0].token, START_TOKEN);
-    NodeAssert.ok(on.sent[0].alert);
-    // No second start while the first is still waiting for its update token.
-    await on.core.publish({
-      threadId: "thread-2",
-      state: state("running", { threadId: "thread-2" }),
-    });
-    NodeAssert.equal(on.sent.length, 1);
-    const payload = makeLiveActivityPayload({ ...on.sent[0], nowSeconds: 1_000 });
-    NodeAssert.equal(payload.aps["attributes-type"], "LiveActivityAttributes");
-    NodeAssert.deepEqual(payload.aps.attributes, {});
+    const { sent, core } = setup();
+    await core.registerDevice(
+      device({ preferences: preferences({ notificationsEnabled: false }) }),
+    );
+    await core.publish({ threadId: "thread-1", state: state("waiting_for_approval") });
+    NodeAssert.equal(sent.length, 0);
+    await core.registerLiveActivity({ deviceId: "device-0001", activityPushToken: ACTIVITY_TOKEN });
+    NodeAssert.equal(sent.at(-1).alert, null);
+    await core.publish({ threadId: "thread-1", state: state("running") });
+    await core.publish({ threadId: "thread-1", state: state("waiting_for_input") });
+    NodeAssert.equal(sent.at(-1).event, "update");
+    NodeAssert.deepEqual(sent.at(-1).alert, { title: "Fix the build", body: "Input: Workspace" });
+    NodeAssert.ok(sent.every((entry) => entry.type === "live"));
   },
 );
+
+NodeTest.test("a registration that is not upstream's contract is refused", async () => {
+  const { core } = setup();
+  await NodeAssert.rejects(
+    core.registerDevice({ deviceId: "device-0001", label: "iPhone", platform: "ios" }),
+    RegistrationInvalidError,
+  );
+  await core.registerDevice(device());
+  await NodeAssert.rejects(
+    core.registerLiveActivity({ deviceId: "device-0001", activityPushToken: "not hex" }),
+    RegistrationInvalidError,
+  );
+});
+
+NodeTest.test("Chinese locale: card statuses, subtitle and alerts are localized", async () => {
+  const { sent, core } = setup({ locale: "zh" });
+  await core.registerDevice(device());
+  await core.publish({ threadId: "thread-1", state: state("running") });
+  await core.registerLiveActivity({ deviceId: "device-0001", activityPushToken: ACTIVITY_TOKEN });
+  NodeAssert.equal(sent.at(-1).aggregate.subtitle, "代理工作中");
+  NodeAssert.equal(sent.at(-1).aggregate.activities[0].status, "工作中");
+  await core.publish({ threadId: "thread-1", state: state("waiting_for_approval") });
+  NodeAssert.deepEqual(sent.at(-1).alert, { title: "Fix the build", body: "等你批准: Workspace" });
+  await core.publish({
+    threadId: "thread-2",
+    state: state("waiting_for_input", { threadId: "thread-2", threadTitle: "Second" }),
+  });
+  await core.publish({ threadId: "thread-1", state: state("running") });
+  await core.publish({
+    threadId: "thread-3",
+    state: state("waiting_for_input", { threadId: "thread-3", threadTitle: "Third" }),
+  });
+  NodeAssert.equal(sent.at(-1).alert.body, "等你输入: Workspace");
+});
+
+NodeTest.test("a running row upstream considers expired drops off the card", async () => {
+  const { clock, sent, core } = setup();
+  await core.registerDevice(device());
+  await core.publish({ threadId: "thread-1", state: state("running") });
+  await core.registerLiveActivity({ deviceId: "device-0001", activityPushToken: ACTIVITY_TOKEN });
+  clock.now += 2 * 60 * 60_000 + 60_000;
+  await core.sweep({ refresh: false });
+  NodeAssert.equal(sent.at(-1).event, "end");
+});
 
 NodeTest.test("a reinstall with the same APNs token replaces the old device", async () => {
   const { store, core } = setup();

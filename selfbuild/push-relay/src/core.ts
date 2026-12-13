@@ -1,79 +1,100 @@
 // Holds thread rows and device targets, and turns publishes and registrations into APNs sends.
+// Card content and alert decisions are upstream's (official.ts); this file is the plumbing.
 
-import { isPermanentTokenFailure } from "./apns.mjs";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+
+import { isPermanentTokenFailure, type ApnsResult, type ApnsSender } from "./apns.ts";
+import type { Publish } from "./awareness.ts";
+import { needsRefresh, planDeliveries, type Delivery, type DeviceTarget } from "./delivery.ts";
 import {
   isTerminalPhase,
   makeAggregateState,
-  makeEndedAggregate,
-  TERMINAL_DISPLAY_TTL_MS,
-} from "./aggregate.mjs";
-import { toMs } from "./awareness.mjs";
-import { needsRefresh, planDeliveries } from "./delivery.mjs";
+  RelayDeviceRegistrationRequest,
+  RelayLiveActivityRegistrationRequest,
+  TERMINAL_AGENT_ACTIVITY_DISPLAY_TTL_MS,
+  type RelayAgentActivityAggregateState,
+  type RelayAgentActivityState,
+} from "./official.ts";
+import {
+  endedAggregate,
+  localizeAggregate,
+  OTHER_APNS_ENVIRONMENT,
+  type Locale,
+} from "./overrides.ts";
+import type { Store } from "./store.ts";
 
-const OTHER_ENVIRONMENT = { sandbox: "production", production: "sandbox" };
-const tokenSuffix = (token) => String(token).slice(-6);
+type ApnsEnvironment = "sandbox" | "production";
+export type Log = (message: string, fields?: Record<string, unknown>) => void;
 
-function cleanPreferences(input) {
-  const flag = (value, fallback) => (typeof value === "boolean" ? value : fallback);
-  return {
-    liveActivitiesEnabled: flag(input?.liveActivitiesEnabled, true),
-    notificationsEnabled: flag(input?.notificationsEnabled, false),
-    notifyOnApproval: flag(input?.notifyOnApproval, true),
-    notifyOnInput: flag(input?.notifyOnInput, true),
-    notifyOnCompletion: flag(input?.notifyOnCompletion, true),
-    notifyOnFailure: flag(input?.notifyOnFailure, true),
-  };
-}
+const tokenSuffix = (token: string): string => token.slice(-6);
 
-const optionalToken = (value) =>
-  typeof value === "string" && /^[0-9a-fA-F]{16,512}$/.test(value.trim()) ? value.trim() : null;
+// The app sends upstream's registration contracts; the JSON codec is how the route decodes them.
+const decodeDeviceRegistration = Schema.decodeUnknownOption(
+  Schema.toCodecJson(RelayDeviceRegistrationRequest),
+);
+const decodeLiveActivityRegistration = Schema.decodeUnknownOption(
+  Schema.toCodecJson(RelayLiveActivityRegistrationRequest),
+);
+
+// A token becomes part of the APNs request path.
+const apnsToken = (value: string | undefined): string | null =>
+  value !== undefined && /^[0-9a-fA-F]{16,512}$/.test(value) ? value : null;
 
 export class RegistrationInvalidError extends Error {}
 
 export class RelayCore {
-  #store;
-  #apns;
-  #environment;
-  #remoteStart;
-  #now;
-  #log;
-  #queue = Promise.resolve();
+  readonly #store: Store;
+  readonly #apns: ApnsSender;
+  readonly #environment: ApnsEnvironment;
+  readonly #locale: Locale;
+  readonly #now: () => number;
+  readonly #log: Log;
+  #queue: Promise<unknown> = Promise.resolve();
 
-  constructor({
-    store,
-    apns,
-    apnsEnvironment = "sandbox",
-    remoteStart = false,
-    now = Date.now,
-    log = () => {},
+  constructor(options: {
+    readonly store: Store;
+    readonly apns: ApnsSender;
+    readonly apnsEnvironment?: ApnsEnvironment;
+    readonly locale?: Locale;
+    readonly now?: () => number;
+    readonly log?: Log;
   }) {
-    this.#store = store;
-    this.#apns = apns;
-    this.#environment = apnsEnvironment;
-    this.#remoteStart = remoteStart;
-    this.#now = now;
-    this.#log = log;
+    this.#store = options.store;
+    this.#apns = options.apns;
+    this.#environment = options.apnsEnvironment ?? "sandbox";
+    this.#locale = options.locale ?? "en";
+    this.#now = options.now ?? Date.now;
+    this.#log = options.log ?? (() => {});
   }
 
-  get rows() {
+  get rows(): Array<RelayAgentActivityState> {
     return [...this.#store.rows.values()];
   }
 
-  #serial(task) {
+  #serial<A>(task: () => Promise<A>): Promise<A> {
     const run = this.#queue.then(task, task);
     this.#queue = run.catch(() => {});
     return run;
   }
 
-  #aggregate(terminalState = null) {
-    return makeAggregateState({ states: this.rows, terminalState, nowMs: this.#now() });
+  #aggregate(
+    terminalState: RelayAgentActivityState | null = null,
+  ): RelayAgentActivityAggregateState | null {
+    const aggregate = makeAggregateState({
+      activeStates: this.rows,
+      terminalState,
+      nowMs: this.#now(),
+    });
+    return aggregate === null ? null : localizeAggregate(aggregate, this.#locale);
   }
 
-  snapshot() {
+  snapshot(): { readonly aggregate: RelayAgentActivityAggregateState | null } {
     return { aggregate: this.#aggregate() };
   }
 
-  publish({ threadId, state }) {
+  publish(publish: Publish): Promise<void> {
+    const { threadId, state } = publish;
     return this.#serial(async () => {
       if (state) this.#store.rows.set(threadId, state);
       else this.#store.rows.delete(threadId);
@@ -86,31 +107,27 @@ export class RelayCore {
     });
   }
 
-  registerDevice(payload) {
+  registerDevice(body: unknown): Promise<void> {
     return this.#serial(async () => {
-      const deviceId = typeof payload?.deviceId === "string" ? payload.deviceId.trim() : "";
-      if (!/^[A-Za-z0-9._:-]{8,128}$/.test(deviceId))
-        throw new RegistrationInvalidError("deviceId");
-      if (payload.platform !== undefined && payload.platform !== "ios") {
-        throw new RegistrationInvalidError("platform");
-      }
+      const registration = Option.getOrNull(decodeDeviceRegistration(body));
+      if (registration === null) throw new RegistrationInvalidError("device registration");
+      if (registration.platform !== "ios") throw new RegistrationInvalidError("platform");
+      const { deviceId } = registration;
       const existing = this.#store.devices.get(deviceId);
-      const pushToken = optionalToken(payload.pushToken);
-      const pushToStartToken = optionalToken(payload.pushToStartToken);
+      const pushToken = apnsToken(registration.pushToken);
       // A reinstall registers the same APNs token under a new device id.
       for (const other of this.#store.devices.values()) {
         if (other.deviceId !== deviceId && pushToken && other.pushToken === pushToken) {
           this.#store.devices.delete(other.deviceId);
         }
       }
-      const target = {
+      const target: DeviceTarget = {
         ...existing,
         deviceId,
-        label: String(payload.label ?? existing?.label ?? "iOS device").slice(0, 120),
-        appVersion: typeof payload.appVersion === "string" ? payload.appVersion.slice(0, 40) : null,
+        label: registration.label.slice(0, 120),
+        appVersion: registration.appVersion?.slice(0, 40) ?? null,
         pushToken: pushToken ?? existing?.pushToken ?? null,
-        pushToStartToken: pushToStartToken ?? existing?.pushToStartToken ?? null,
-        preferences: cleanPreferences(payload.preferences),
+        preferences: registration.preferences,
         updatedAt: new Date(this.#now()).toISOString(),
       };
       this.#store.devices.set(deviceId, target);
@@ -118,14 +135,13 @@ export class RelayCore {
       this.#log("device registered", {
         deviceId,
         hasPushToken: target.pushToken !== null,
-        hasPushToStartToken: target.pushToStartToken !== null,
         preferences: target.preferences,
       });
       await this.#deliver(target, { aggregate: this.#aggregate(), state: null, replay: true });
     });
   }
 
-  unregisterDevice(deviceId) {
+  unregisterDevice(deviceId: string): Promise<void> {
     return this.#serial(async () => {
       if (this.#store.devices.delete(deviceId)) {
         this.#store.save();
@@ -134,10 +150,12 @@ export class RelayCore {
     });
   }
 
-  registerLiveActivity(payload) {
+  registerLiveActivity(body: unknown): Promise<void> {
     return this.#serial(async () => {
-      const target = this.#store.devices.get(payload?.deviceId);
-      const activityPushToken = optionalToken(payload?.activityPushToken);
+      const registration = Option.getOrNull(decodeLiveActivityRegistration(body));
+      if (registration === null) throw new RegistrationInvalidError("live activity registration");
+      const target = this.#store.devices.get(registration.deviceId);
+      const activityPushToken = apnsToken(registration.activityPushToken);
       if (!target) throw new RegistrationInvalidError("unknown deviceId");
       if (!activityPushToken) throw new RegistrationInvalidError("activityPushToken");
       const nowIso = new Date(this.#now()).toISOString();
@@ -146,7 +164,6 @@ export class RelayCore {
         target.armedAt = nowIso;
         target.lastAggregate = null;
         target.lastLiveActivityDeliveryAt = null;
-        target.remoteStartQueuedAt = null;
       }
       target.updatedAt = nowIso;
       this.#store.save();
@@ -159,14 +176,16 @@ export class RelayCore {
   }
 
   /** Periodic: refreshes cards before they go stale, ends cards with nothing to show, prunes old rows. */
-  sweep({ refresh = true } = {}) {
+  sweep(options: { readonly refresh?: boolean } = {}): Promise<void> {
+    const refresh = options.refresh ?? true;
     return this.#serial(async () => {
       const nowMs = this.#now();
       for (const [threadId, row] of this.#store.rows) {
-        const updatedAtMs = toMs(row.updatedAt);
+        const updatedAtMs = Date.parse(row.updatedAt);
         if (
           isTerminalPhase(row) &&
-          (updatedAtMs === null || nowMs - updatedAtMs > TERMINAL_DISPLAY_TTL_MS)
+          (Number.isNaN(updatedAtMs) ||
+            nowMs - updatedAtMs > TERMINAL_AGENT_ACTIVITY_DISPLAY_TTL_MS)
         ) {
           this.#store.rows.delete(threadId);
           this.#store.save();
@@ -174,14 +193,10 @@ export class RelayCore {
       }
       const aggregate = this.#aggregate();
       for (const target of this.#store.devices.values()) {
-        if (!target.activityPushToken) continue;
+        const token = target.activityPushToken;
+        if (!token) continue;
         if (refresh && aggregate !== null && needsRefresh({ target, nowMs })) {
-          await this.#send(target, {
-            kind: "live_activity_update",
-            token: target.activityPushToken,
-            aggregate,
-            alert: null,
-          });
+          await this.#send(target, { kind: "live_activity_update", token, aggregate, alert: null });
           continue;
         }
         await this.#deliver(target, { aggregate, state: null, replay: true });
@@ -189,20 +204,26 @@ export class RelayCore {
     });
   }
 
-  async #deliver(target, { aggregate, state, replay = false }) {
-    const preferences = target.preferences ?? null;
+  async #deliver(
+    target: DeviceTarget,
+    input: {
+      readonly aggregate: RelayAgentActivityAggregateState | null;
+      readonly state: RelayAgentActivityState | null;
+      readonly replay?: boolean;
+    },
+  ): Promise<void> {
     const deliveries = planDeliveries({
       target,
-      aggregate: preferences?.liveActivitiesEnabled === false ? null : aggregate,
-      state: preferences?.notificationsEnabled === true ? state : null,
+      aggregate: input.aggregate,
+      state: input.state,
       nowMs: this.#now(),
-      replay,
-      remoteStart: this.#remoteStart,
+      replay: input.replay === true,
+      locale: this.#locale,
     });
     for (const delivery of deliveries) await this.#send(target, delivery);
   }
 
-  async #attempt(environment, delivery) {
+  #attempt(environment: ApnsEnvironment, delivery: Delivery): Promise<ApnsResult> {
     const nowMs = this.#now();
     switch (delivery.kind) {
       case "push_notification":
@@ -211,42 +232,33 @@ export class RelayCore {
           token: delivery.token,
           notification: delivery.notification,
         });
-      case "live_activity_start":
-        return this.#apns.sendLiveActivity({
-          environment,
-          token: delivery.token,
-          event: "start",
-          aggregate: delivery.aggregate,
-          alert: { title: delivery.aggregate.title, body: delivery.aggregate.subtitle },
-          nowMs,
-        });
       case "live_activity_end":
         return this.#apns.sendLiveActivity({
           environment,
           token: delivery.token,
           event: "end",
-          aggregate: delivery.aggregate ?? makeEndedAggregate(nowMs),
-          alert: delivery.alert ?? null,
+          aggregate: endedAggregate(nowMs, this.#locale),
+          alert: delivery.alert,
           nowMs,
         });
-      default:
+      case "live_activity_update":
         return this.#apns.sendLiveActivity({
           environment,
           token: delivery.token,
           event: "update",
           aggregate: delivery.aggregate,
-          alert: delivery.alert ?? null,
+          alert: delivery.alert,
           nowMs,
         });
     }
   }
 
-  async #send(target, delivery) {
+  async #send(target: DeviceTarget, delivery: Delivery): Promise<ApnsResult> {
     const preferred = target.apsEnvironment ?? this.#environment;
     let result = await this.#attempt(preferred, delivery);
-    // A token minted for the other APNs environment is rejected as BadDeviceToken.
+    // overrides.ts #4
     if (!result.ok && result.status === 400 && result.reason === "BadDeviceToken") {
-      const other = OTHER_ENVIRONMENT[preferred];
+      const other = OTHER_APNS_ENVIRONMENT[preferred];
       const retry = await this.#attempt(other, delivery);
       if (retry.ok) {
         target.apsEnvironment = other;
@@ -260,12 +272,9 @@ export class RelayCore {
         target.lastLiveActivityDeliveryAt = nowIso;
       } else if (delivery.kind === "live_activity_end") {
         this.#clearActivity(target);
-      } else if (delivery.kind === "live_activity_start") {
-        target.remoteStartQueuedAt = nowIso;
       }
     } else if (isPermanentTokenFailure(result)) {
       if (delivery.kind === "push_notification") target.pushToken = null;
-      else if (delivery.kind === "live_activity_start") target.pushToStartToken = null;
       else this.#clearActivity(target);
     }
     this.#store.save();
@@ -273,7 +282,7 @@ export class RelayCore {
       deviceId: target.deviceId,
       kind: delivery.kind,
       token: tokenSuffix(delivery.token),
-      alert: Boolean(delivery.alert ?? delivery.notification),
+      alert: delivery.kind === "push_notification" || delivery.alert !== null,
       ok: result.ok,
       status: result.status,
       reason: result.reason ?? null,
@@ -281,7 +290,7 @@ export class RelayCore {
     return result;
   }
 
-  #clearActivity(target) {
+  #clearActivity(target: DeviceTarget): void {
     target.activityPushToken = null;
     target.armedAt = null;
     target.lastAggregate = null;

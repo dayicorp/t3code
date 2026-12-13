@@ -12,11 +12,14 @@ import * as NodeURL from "node:url";
 
 import { PROJECT, thread } from "./fixtures.mjs";
 
+// The bundle `./build.sh` writes: these tests run what gets deployed.
 const RELAY = NodePath.join(
   NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)),
   "..",
+  "dist",
   "relay.mjs",
 );
+if (!NodeFS.existsSync(RELAY)) throw new Error(`${RELAY} is missing; run ./build.sh first`);
 const SECRET = "s".repeat(48);
 const T3_TOKEN = "t3-session-token";
 const DEVICE_TOKEN = "a".repeat(64);
@@ -151,19 +154,34 @@ const device = (overrides = {}) => ({
   label: "iPhone",
   platform: "ios",
   iosMajorVersion: 27,
+  appVersion: "2.5.0",
+  bundleId: "com.example.t3self",
+  apsEnvironment: "production",
   pushToken: DEVICE_TOKEN,
-  preferences: { liveActivitiesEnabled: true, notificationsEnabled: true },
+  preferences: {
+    liveActivitiesEnabled: true,
+    notificationsEnabled: true,
+    notifyOnApproval: true,
+    notifyOnInput: true,
+    notifyOnCompletion: true,
+    notifyOnFailure: true,
+  },
   ...overrides,
 });
 
-const running = () => thread({ status: "running", activityRunStatus: "running" });
+const running = () =>
+  thread({
+    status: "running",
+    activityRunStatus: "running",
+    updatedAt: new Date().toISOString(),
+  });
 const approval = () =>
   thread({
     status: "running",
     activityRunStatus: "running",
     pendingRuntimeRequest: {
       id: "request-1",
-      kind: "command_approval",
+      kind: "command",
       createdAt: new Date().toISOString(),
     },
     updatedAt: new Date().toISOString(),
