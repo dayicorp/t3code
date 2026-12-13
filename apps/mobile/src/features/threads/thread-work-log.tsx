@@ -75,6 +75,7 @@ import { T3Wordmark } from "../../components/T3Wordmark";
 import { BrowserAppIcon } from "./BrowserAppIcon";
 import { useAppActive, useReduceMotionEnabled } from "../../lib/appState";
 import { cn } from "../../lib/cn";
+import { REMOTE_MEDIA_BLOCKED } from "../../lib/remoteMediaPolicy";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import { THREAD_WORK_ROW_MIN_HEIGHT, type deriveThreadWorkLogSizing } from "../../lib/layout";
 import {
@@ -1697,7 +1698,9 @@ function ToolActivityIconView(props: {
     return <WorkLogIcon icon={props.fallback} color={props.fallbackColor} />;
   }
   if (props.icon._tag === "website") {
-    const source = toolActivityFaviconUrl(props.icon, props.themeAppearance, 32);
+    const source = REMOTE_MEDIA_BLOCKED
+      ? null
+      : toolActivityFaviconUrl(props.icon, props.themeAppearance, 32);
     return source ? (
       <ToolActivityImage
         key={source}
