@@ -35,6 +35,9 @@ const selfBuildPushRelay =
   isSelfBuild && selfBuildPushRelayUrls.length > 0 && selfBuildPushRelayToken
     ? { urls: selfBuildPushRelayUrls, token: selfBuildPushRelayToken }
     : null;
+// Repo-relative PNG paths; unset keeps the development icon set.
+const selfBuildIcon = repoEnv.T3CODE_SELF_BUILD_ICON?.trim();
+const selfBuildSplashIcon = repoEnv.T3CODE_SELF_BUILD_SPLASH_ICON?.trim() || selfBuildIcon;
 
 if (
   isSelfBuild &&
@@ -152,7 +155,13 @@ const variant = isSelfBuild
       appName: selfBuildAppName,
       scheme: selfBuildScheme,
       iosBundleIdentifier: selfBuildBundleIdentifier!,
-      assets: DEVELOPMENT_ASSETS,
+      assets: {
+        ...DEVELOPMENT_ASSETS,
+        ...(selfBuildIcon
+          ? { appIcon: fromRepoRoot(selfBuildIcon), iosIcon: fromRepoRoot(selfBuildIcon) }
+          : {}),
+        ...(selfBuildSplashIcon ? { splashIcon: fromRepoRoot(selfBuildSplashIcon) } : {}),
+      },
     }
   : baseVariant;
 // Copied thread links open the app. app.t3.codes/.well-known lists every variant's identifiers.
