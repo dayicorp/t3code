@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Copy to ~/Library/LaunchAgents/com.t3self.push-relay.plist, replace HOME_DIR and REPO_DIR, then:
+     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.t3self.push-relay.plist -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.t3self.push-relay</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/node</string>
+    <string>REPO_DIR/selfbuild/push-relay/relay.mjs</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>HOME_DIR/.t3push/relay.log</string>
+  <key>StandardErrorPath</key>
+  <string>HOME_DIR/.t3push/relay.log</string>
+</dict>
+</plist>

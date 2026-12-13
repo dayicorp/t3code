@@ -18,6 +18,15 @@ export EXPO_NO_GIT_STATUS=1
 export EXPO_NO_TELEMETRY=1
 export DO_NOT_TRACK=1
 
+# Self-hosted push relay addresses and bearer secret (written by push-relay/setup.sh); optional.
+PUSH_RELAY_ENV="${T3PUSH_APP_ENV:-$HOME/.t3push/app.env}"
+if [[ -f "$PUSH_RELAY_ENV" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$PUSH_RELAY_ENV"
+  set +a
+fi
+
 DEVICE="${1:-}"
 if [[ -z "$DEVICE" ]]; then
   DEVICE="$(xcrun devicectl list devices 2>/dev/null | awk '/iPhone/ && /physical/ && /available/ {for (i=1;i<=NF;i++) if ($i ~ /^[0-9A-F]{8}-[0-9A-F]{16}$/) print $i}' | head -1)"

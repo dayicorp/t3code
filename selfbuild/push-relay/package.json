@@ -1,0 +1,13 @@
+{
+  "name": "t3self-push-relay",
+  "private": true,
+  "description": "Pushes T3 Code agent activity from a self-hosted t3 server straight to APNs (Live Activity + alerts).",
+  "type": "module",
+  "scripts": {
+    "start": "node relay.mjs",
+    "test": "node --test test/"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
