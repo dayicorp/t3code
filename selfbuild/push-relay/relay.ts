@@ -151,6 +151,7 @@ const server = createRegistrationServer({
     devices: store.devices.size,
     rows: store.rows.size,
     undecodedThreads,
+    apns: core.deliveryHealth(),
   }),
 });
 const host = config.listen.host ?? "127.0.0.1";

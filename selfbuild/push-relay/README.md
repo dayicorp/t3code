@@ -110,16 +110,21 @@ and `3213f5efd9`: iOS 27 starts the card, but the app never gets that card's upd
 Every route except `/healthz` needs `Authorization: Bearer <relay.secret>`. The bodies are
 upstream's contracts; a body they reject gets a 400.
 
-| Route                          | Body                                                    |
-| ------------------------------ | ------------------------------------------------------- |
-| `POST /v1/devices`             | `RelayDeviceRegistrationRequest`                        |
-| `DELETE /v1/devices/:deviceId` |                                                         |
-| `POST /v1/live-activities`     | `RelayLiveActivityRegistrationRequest`                  |
-| `GET /v1/agent-activity`       | returns `{ aggregate }`, the current card content       |
-| `GET /healthz`                 | `{ ok, lastPollOkAt, devices, rows, undecodedThreads }` |
+| Route                          | Body                                                          |
+| ------------------------------ | ------------------------------------------------------------- |
+| `POST /v1/devices`             | `RelayDeviceRegistrationRequest`                              |
+| `DELETE /v1/devices/:deviceId` |                                                               |
+| `POST /v1/live-activities`     | `RelayLiveActivityRegistrationRequest`                        |
+| `GET /v1/agent-activity`       | returns `{ aggregate }`, the current card content             |
+| `GET /healthz`                 | `{ ok, lastPollOkAt, devices, rows, undecodedThreads, apns }` |
 
 `undecodedThreads` counts threads the t3 server sent that this build's upstream schema does not
 accept; they get no card. Above zero means the server is newer than the relay: upgrade (below).
+
+`apns` is `{ lastOkAt, lastFailedAt, consecutiveFailures, lastFailure }` for the sends since the
+relay started. `consecutiveFailures` counts sends in a row that APNs did not accept (no answer, or
+a status other than a retired token) and returns to zero on the next accepted send; `lastFailure`
+is `{ status, reason }`, with status 0 when APNs gave no answer.
 
 ## Setup
 

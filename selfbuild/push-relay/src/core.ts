@@ -44,6 +44,15 @@ const apnsToken = (value: string | undefined): string | null =>
 
 export class RegistrationInvalidError extends Error {}
 
+/** Outcome of the APNs sends since the relay started, for `/healthz`. */
+export interface DeliveryHealth {
+  readonly lastOkAt: string | null;
+  readonly lastFailedAt: string | null;
+  /** Sends in a row that APNs did not accept; a token APNs retired is not counted. */
+  readonly consecutiveFailures: number;
+  readonly lastFailure: { readonly status: number; readonly reason: string | null } | null;
+}
+
 export class RelayCore {
   readonly #store: Store;
   readonly #apns: ApnsSender;
@@ -52,6 +61,12 @@ export class RelayCore {
   readonly #now: () => number;
   readonly #log: Log;
   #queue: Promise<unknown> = Promise.resolve();
+  #deliveryHealth: DeliveryHealth = {
+    lastOkAt: null,
+    lastFailedAt: null,
+    consecutiveFailures: 0,
+    lastFailure: null,
+  };
 
   constructor(options: {
     readonly store: Store;
@@ -272,6 +287,16 @@ export class RelayCore {
     }
     const nowIso = new Date(this.#now()).toISOString();
     if (result.ok) {
+      this.#deliveryHealth = { ...this.#deliveryHealth, lastOkAt: nowIso, consecutiveFailures: 0 };
+    } else if (!isPermanentTokenFailure(result)) {
+      this.#deliveryHealth = {
+        ...this.#deliveryHealth,
+        lastFailedAt: nowIso,
+        consecutiveFailures: this.#deliveryHealth.consecutiveFailures + 1,
+        lastFailure: { status: result.status, reason: result.reason ?? null },
+      };
+    }
+    if (result.ok) {
       if (delivery.kind === "live_activity_update") {
         target.lastAggregate = delivery.aggregate;
         target.lastLiveActivityDeliveryAt = nowIso;
@@ -294,6 +319,10 @@ export class RelayCore {
       ...(result.retriedAfter ? { retriedAfter: result.retriedAfter } : {}),
     });
     return result;
+  }
+
+  deliveryHealth(): DeliveryHealth {
+    return this.#deliveryHealth;
   }
 
   #clearActivity(target: DeviceTarget): void {

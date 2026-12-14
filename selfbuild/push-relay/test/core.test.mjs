@@ -243,3 +243,45 @@ NodeTest.test("a card whose token APNs rejects is forgotten", async () => {
   await core.publish({ threadId: "thread-1", state: state("waiting_for_approval") });
   NodeAssert.equal(sent.at(-1).type, "push");
 });
+
+NodeTest.test("delivery health counts sends in a row that APNs did not accept", async () => {
+  let answer = { ok: false, status: 0, reason: "timeout", apnsId: null };
+  const { clock, core } = setup({ respond: () => answer });
+  NodeAssert.deepEqual(core.deliveryHealth(), {
+    lastOkAt: null,
+    lastFailedAt: null,
+    consecutiveFailures: 0,
+    lastFailure: null,
+  });
+  await core.registerDevice(device());
+  await core.publish({ threadId: "thread-1", state: state("waiting_for_approval") });
+  clock.now += 60_000;
+  await core.publish({
+    threadId: "thread-2",
+    state: state("waiting_for_approval", { threadId: "thread-2" }),
+  });
+  NodeAssert.equal(core.deliveryHealth().consecutiveFailures, 2);
+  NodeAssert.deepEqual(core.deliveryHealth().lastFailure, { status: 0, reason: "timeout" });
+  NodeAssert.equal(core.deliveryHealth().lastFailedAt, new Date(clock.now).toISOString());
+  NodeAssert.equal(core.deliveryHealth().lastOkAt, null);
+
+  answer = { ok: true, status: 200, apnsId: "id" };
+  clock.now += 60_000;
+  await core.publish({
+    threadId: "thread-3",
+    state: state("waiting_for_approval", { threadId: "thread-3" }),
+  });
+  NodeAssert.equal(core.deliveryHealth().consecutiveFailures, 0);
+  NodeAssert.equal(core.deliveryHealth().lastOkAt, new Date(clock.now).toISOString());
+  NodeAssert.deepEqual(core.deliveryHealth().lastFailure, { status: 0, reason: "timeout" });
+});
+
+NodeTest.test("a token APNs retired does not count as a failed delivery", async () => {
+  const { core } = setup({
+    respond: () => ({ ok: false, status: 410, reason: "Unregistered", apnsId: null }),
+  });
+  await core.registerDevice(device());
+  await core.publish({ threadId: "thread-1", state: state("waiting_for_approval") });
+  NodeAssert.equal(core.deliveryHealth().consecutiveFailures, 0);
+  NodeAssert.equal(core.deliveryHealth().lastFailedAt, null);
+});
