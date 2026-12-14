@@ -291,6 +291,7 @@ export class RelayCore {
       ok: result.ok,
       status: result.status,
       reason: result.reason ?? null,
+      ...(result.retriedAfter ? { retriedAfter: result.retriedAfter } : {}),
     });
     return result;
   }

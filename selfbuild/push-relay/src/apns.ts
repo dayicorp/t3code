@@ -22,6 +22,8 @@ const MAX_LIVE_ACTIVITY_PAYLOAD_BYTES = 4096;
 const MIN_FITTED_TEXT_LENGTH = 8;
 const PROVIDER_TOKEN_TTL_MS = 40 * 60 * 1_000;
 const REQUEST_TIMEOUT_MS = 10_000;
+// A connection idle for longer than this is replaced before the next send.
+const SESSION_IDLE_LIMIT_MS = 30_000;
 const PERMANENT_TOKEN_REASONS = new Set([
   "BadDeviceToken",
   "DeviceTokenNotForTopic",
@@ -42,6 +44,8 @@ export interface ApnsResult {
   readonly status: number;
   readonly reason?: string;
   readonly apnsId: string | null;
+  /** Reason of the first attempt when the result comes from the retry. */
+  readonly retriedAfter?: string;
 }
 
 export interface LiveActivitySend {
@@ -200,13 +204,25 @@ const transportFailure = (error: unknown): ApnsResult => {
   };
 };
 
+interface ApnsPost {
+  readonly environment: ApnsEnvironment;
+  readonly token: string;
+  readonly headers: Record<string, string>;
+  readonly payload: unknown;
+}
+
 export class ApnsClient implements ApnsSender {
   readonly #keyId: string;
   readonly #teamId: string;
   readonly #bundleId: string;
   readonly #privateKey: NodeCrypto.KeyObject;
   readonly #hosts: ApnsHosts;
-  readonly #sessions = new Map<ApnsEnvironment, NodeHttp2.ClientHttp2Session>();
+  readonly #requestTimeoutMs: number;
+  readonly #sessionIdleLimitMs: number;
+  readonly #sessions = new Map<
+    ApnsEnvironment,
+    { readonly session: NodeHttp2.ClientHttp2Session; usedAtMs: number }
+  >();
   #providerToken: { readonly value: string; readonly issuedAtMs: number } | null = null;
 
   constructor(options: {
@@ -215,12 +231,16 @@ export class ApnsClient implements ApnsSender {
     readonly bundleId: string;
     readonly keyFile: string;
     readonly hosts?: ApnsHosts;
+    readonly requestTimeoutMs?: number;
+    readonly sessionIdleLimitMs?: number;
   }) {
     this.#keyId = options.keyId;
     this.#teamId = options.teamId;
     this.#bundleId = options.bundleId;
     this.#privateKey = NodeCrypto.createPrivateKey(NodeFS.readFileSync(options.keyFile));
     this.#hosts = options.hosts ?? HOSTS;
+    this.#requestTimeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
+    this.#sessionIdleLimitMs = options.sessionIdleLimitMs ?? SESSION_IDLE_LIMIT_MS;
   }
 
   #jwt(nowMs: number): string {
@@ -238,36 +258,58 @@ export class ApnsClient implements ApnsSender {
     return value;
   }
 
-  #session(environment: ApnsEnvironment): NodeHttp2.ClientHttp2Session {
+  #dropSession(environment: ApnsEnvironment, session: NodeHttp2.ClientHttp2Session): void {
+    if (this.#sessions.get(environment)?.session === session) this.#sessions.delete(environment);
+    if (!session.destroyed) session.destroy();
+  }
+
+  #session(environment: ApnsEnvironment, nowMs: number): NodeHttp2.ClientHttp2Session {
     const existing = this.#sessions.get(environment);
-    if (existing && !existing.closed && !existing.destroyed) return existing;
+    if (existing) {
+      const { session } = existing;
+      const usable =
+        !session.closed &&
+        !session.destroyed &&
+        nowMs - existing.usedAtMs <= this.#sessionIdleLimitMs;
+      if (usable) {
+        existing.usedAtMs = nowMs;
+        return session;
+      }
+      this.#dropSession(environment, session);
+    }
     const session = NodeHttp2.connect(this.#hosts[environment]);
     const drop = () => {
-      if (this.#sessions.get(environment) === session) this.#sessions.delete(environment);
+      if (this.#sessions.get(environment)?.session === session) this.#sessions.delete(environment);
     };
     session.on("error", drop);
     session.on("close", drop);
     session.on("goaway", drop);
-    this.#sessions.set(environment, session);
+    this.#sessions.set(environment, { session, usedAtMs: nowMs });
     return session;
   }
 
-  #post(input: {
-    readonly environment: ApnsEnvironment;
-    readonly token: string;
-    readonly headers: Record<string, string>;
-    readonly payload: unknown;
-  }): Promise<ApnsResult> {
+  async #post(input: ApnsPost): Promise<ApnsResult> {
+    const first = await this.#attempt(input);
+    // Status 0 means no HTTP response arrived; #attempt has already dropped that connection.
+    if (first.status !== 0) return first;
+    const second = await this.#attempt(input);
+    return { ...second, retriedAfter: first.reason ?? "transport:unknown" };
+  }
+
+  #attempt(input: ApnsPost): Promise<ApnsResult> {
     return new Promise((resolve) => {
       let settled = false;
+      let session: NodeHttp2.ClientHttp2Session | null = null;
       const finish = (result: ApnsResult) => {
         if (settled) return;
         settled = true;
+        if (result.status === 0 && session) this.#dropSession(input.environment, session);
         resolve(result);
       };
       let request: NodeHttp2.ClientHttp2Stream;
       try {
-        request = this.#session(input.environment).request({
+        session = this.#session(input.environment, Date.now());
+        request = session.request({
           ":method": "POST",
           ":path": `/3/device/${input.token}`,
           authorization: `bearer ${this.#jwt(Date.now())}`,
@@ -282,7 +324,7 @@ export class ApnsClient implements ApnsSender {
       let apnsId: string | null = null;
       let body = "";
       request.setEncoding("utf8");
-      request.setTimeout(REQUEST_TIMEOUT_MS, () => {
+      request.setTimeout(this.#requestTimeoutMs, () => {
         request.close(NodeHttp2.constants.NGHTTP2_CANCEL);
         finish({ ok: false, status: 0, reason: "transport:timeout", apnsId: null });
       });
@@ -349,7 +391,7 @@ export class ApnsClient implements ApnsSender {
   }
 
   close(): void {
-    for (const session of this.#sessions.values()) session.close();
+    for (const { session } of this.#sessions.values()) session.close();
     this.#sessions.clear();
   }
 }
