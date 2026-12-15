@@ -21,6 +21,11 @@ export EXPO_NO_GIT_STATUS=1
 export EXPO_NO_TELEMETRY=1
 export DO_NOT_TRACK=1
 
+# The iPhone Duo hinge and side-bar APIs ship in the iOS 27.1 SDK; without it that layout code is compiled out.
+if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode-27.1.app ]]; then
+  export DEVELOPER_DIR=/Applications/Xcode-27.1.app/Contents/Developer
+fi
+
 # Self-hosted push relay addresses and bearer secret (written by push-relay/setup.sh); optional.
 PUSH_RELAY_ENV="${T3PUSH_APP_ENV:-$HOME/.t3push/app.env}"
 if [[ -f "$PUSH_RELAY_ENV" ]]; then

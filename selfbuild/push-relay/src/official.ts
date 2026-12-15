@@ -3,7 +3,7 @@
 
 export {
   projectThreadAwarenessV2,
-  subagentAwaitsUser,
+  subagentUserWait,
   type AgentAwarenessState,
   type ProjectThreadAwarenessV2Input,
   type SubagentRequestAwareness,

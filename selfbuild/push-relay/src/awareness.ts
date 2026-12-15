@@ -12,7 +12,7 @@ import {
   isListedThreadLineage,
   projectThreadAwarenessV2,
   RelayAgentActivityState,
-  subagentAwaitsUser,
+  subagentUserWait,
   type SubagentRequestAwareness,
 } from "./official.ts";
 import type { ShellProject, ShellSnapshot, ShellThread } from "./shell.ts";
@@ -206,16 +206,17 @@ export class AwarenessTracker {
     // AgentAwarenessRelay.ts tracks these per event (trackSubagentRequest); a snapshot has them all.
     const pendingByTopLevel = new Map<string, SubagentRequestAwareness>();
     for (const thread of threads.values()) {
-      const request = thread.pendingRuntimeRequest;
-      if (thread.archivedAt !== null || request === null || !subagentAwaitsUser(thread)) continue;
+      if (thread.archivedAt !== null) continue;
+      const wait = subagentUserWait(thread);
+      if (wait === null) continue;
       const topLevelId = findTopLevelThreadId(thread, threads);
       if (topLevelId === null) continue;
       const current = pendingByTopLevel.get(topLevelId);
       if (current === undefined || DateTime.isGreaterThan(thread.updatedAt, current.updatedAt)) {
         pendingByTopLevel.set(topLevelId, {
-          requestId: request.id,
+          requestId: wait.id,
           updatedAt: thread.updatedAt,
-          waitsForInput: request.kind === "user_input",
+          waitsForInput: wait.waitsForInput,
         });
       }
     }
